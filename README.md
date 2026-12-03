@@ -271,3 +271,9 @@ ruff format --check scripts tests
 
 To format edited files, run `ruff format scripts tests`. Ruff uses the version
 installed on the current machine, independently of `uv.lock`.
+
+## External input windows
+
+Cohort aliases `AIBL_mri90` and `AIBL_mri180` identify frozen external evaluations with different MRI date windows. Collection normalizes their cohort to `AIBL` and retains `evaluation_variant` (`same_visit`, `mri90`, or `mri180`) in prediction, metric, comparison, and rule identities. Labels join on the original cohort and participant ID.
+
+`paired_input_variants.csv` compares windows on common predictable participants. It checks that labels, frozen thresholds, and fusion-parameter provenance agree before paired bootstrap estimation. Rule coverage is collected from the corresponding input window. This step evaluates saved probabilities; it does not fit calibration or fusion parameters.

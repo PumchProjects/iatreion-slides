@@ -19,6 +19,7 @@ KEYS = [
     'prediction_kind',
     'stage',
     'cohort',
+    'evaluation_variant',
     'subset',
     'train_cohort',
     'feature_scheme',
@@ -35,12 +36,22 @@ def save(root, name, df, description):
     p.write_text(json.dumps(meta, ensure_ascii=False, indent=2))
 
 
+def population_identity(cohort):
+    for variant in ['mri90', 'mri180']:
+        if cohort.endswith('_' + variant):
+            return cohort.removesuffix('_' + variant), variant
+    return cohort, 'same_visit'
+
+
 def predictions(source, runs, labels):
     rows = []
     for path in sorted((source / 'predictions').glob('**/predictions.npz')):
         meta = json.loads(path.with_suffix('.json').read_text())
         if meta['run_id'] not in runs:
             continue
+        meta['source_cohort'] = meta['cohort']
+        meta['cohort'], inferred = population_identity(meta['cohort'])
+        meta['evaluation_variant'] = meta.get('evaluation_variant', inferred)
         with np.load(path, allow_pickle=False) as z:
             p = z['y_score'][:, meta['positive_index']]
             d = pd.DataFrame(
@@ -80,6 +91,9 @@ def predictions(source, runs, labels):
             'argmax' if meta['threshold_source'] == 'fixed_0.5' else '>='
         )
         d['model_label_version'] = meta['label_version']
+        d['prediction_label_version'] = meta.get(
+            'evaluation_label_version', meta['label_version']
+        )
         d['threshold_source'] = meta['threshold_source']
         d['training_visit_selection'] = meta.get('training_visit_selection', '')
         d['evaluation_visit_selection'] = meta.get('visit_selection', '')
@@ -89,6 +103,8 @@ def predictions(source, runs, labels):
         d['fusion_artifacts'] = json.dumps(
             meta.get('fusion_artifacts', []), sort_keys=True
         )
+        d['source_cohort'] = meta['source_cohort']
+        d['evaluation_input'] = json.dumps(meta.get('source_data', {}), sort_keys=True)
         d['source_log'] = meta.get('source_log', '')
         d['source_log_sha256'] = meta.get('source_log_sha256', '')
         d['source_prediction'] = str(path)
@@ -131,11 +147,11 @@ def evaluate(data, root, resamples, seed):
                 continue
             if (
                 label_column == 'y_true_baseline'
-                and g.model_label_version.eq('baseline_ols_le3_v1').all()
+                and g.prediction_label_version.eq('baseline_ols_le3_v1').all()
             ):
                 continue
             label_version = (
-                g.iloc[0]['model_label_version']
+                g.iloc[0]['prediction_label_version']
                 if label_column == 'y_true'
                 else 'baseline_ols_le3_v1'
             )
@@ -147,6 +163,7 @@ def evaluate(data, root, resamples, seed):
             p = d.probability.to_numpy()
             base = dict(
                 **ident,
+                model_label_version=g.iloc[0]['model_label_version'],
                 evaluation_label_version=label_version,
                 n_eligible=len(eligible),
                 n_evaluated=len(d),
@@ -207,6 +224,7 @@ def evaluate(data, root, resamples, seed):
         'setting',
         'stage',
         'cohort',
+        'evaluation_variant',
         'subset',
         'task',
         'prediction_kind',
@@ -222,7 +240,7 @@ def evaluate(data, root, resamples, seed):
                     continue
                 if (
                     col == 'y_true_baseline'
-                    and g.model_label_version.eq('baseline_ols_le3_v1').all()
+                    and g.prediction_label_version.eq('baseline_ols_le3_v1').all()
                 ):
                     continue
                 ids = common[
@@ -262,10 +280,20 @@ def evaluate(data, root, resamples, seed):
     )
 
     compare_implementations(data, root, resamples, seed)
+    compare_input_variants(data, root, resamples, seed)
 
 
 def compare_implementations(data, root, resamples, seed):
-    keys = ['run_id', 'setting', 'stage', 'cohort', 'subset', 'task', 'prediction_kind']
+    keys = [
+        'run_id',
+        'setting',
+        'stage',
+        'cohort',
+        'evaluation_variant',
+        'subset',
+        'task',
+        'prediction_kind',
+    ]
     rows, differences = [], []
     for key, group in data[data.model == 'rrl'].groupby(keys, sort=False):
         left = group[
@@ -280,7 +308,7 @@ def compare_implementations(data, root, resamples, seed):
                 continue
             if (
                 column == 'y_true_baseline'
-                and group.model_label_version.eq('baseline_ols_le3_v1').all()
+                and group.prediction_label_version.eq('baseline_ols_le3_v1').all()
             ):
                 continue
             ids = common[
@@ -353,10 +381,67 @@ def compare_implementations(data, root, resamples, seed):
     )
 
 
+def compare_input_variants(data, root, resamples, seed):
+    keys = [k for k in KEYS if k != 'evaluation_variant']
+    rows = []
+    for key, group in data.groupby(keys, sort=False):
+        for a, b in combinations(sorted(group.evaluation_variant.unique()), 2):
+            left = group[
+                (group.evaluation_variant == a) & ~group.unavailable
+            ].set_index('subject_id')
+            right = group[
+                (group.evaluation_variant == b) & ~group.unavailable
+            ].set_index('subject_id')
+            common = left.index.intersection(right.index).sort_values()
+            common = common[
+                left.loc[common, 'y_true'].notna() & right.loc[common, 'y_true'].notna()
+            ]
+            if not len(common):
+                continue
+            x, z = left.loc[common], right.loc[common]
+            np.testing.assert_array_equal(x.y_true, z.y_true)
+            np.testing.assert_allclose(x.threshold, z.threshold)
+            assert x.fusion_artifacts.iloc[0] == z.fusion_artifacts.iloc[0]
+            estimates = paired_difference(
+                x.y_true.astype(int),
+                x.probability,
+                x.y_pred.astype(int),
+                z.probability,
+                z.y_pred.astype(int),
+                resamples,
+                seed,
+            )
+            for field, value in (
+                dict(zip(keys, key, strict=True))
+                | dict(
+                    variant_a=a,
+                    variant_b=b,
+                    n_common=len(common),
+                    events=int(x.y_true.sum()),
+                )
+            ).items():
+                estimates[field] = value
+            rows.append(estimates)
+    save(
+        root,
+        'paired_input_variants',
+        pd.concat(rows, ignore_index=True)
+        if rows
+        else pd.DataFrame(
+            columns=keys + ['variant_a', 'variant_b', 'metric', 'difference']
+        ),
+        '共同可预测参与者的输入窗口配对差值（A − B），概率、融合和阈值保持冻结。',
+    )
+
+
 def explanations(source, runs, root):
     from scripts.shap_summary import summarize
 
     summarize(source, runs, root, save)
+    collect_rules(source, runs, root)
+
+
+def collect_rules(source, runs, root):
     rule_tables = []
     for path in sorted((source / 'rules').glob('**/*.csv')):
         run, setting, cohort = path.relative_to(source / 'rules').parts[:3]
@@ -365,7 +450,8 @@ def explanations(source, runs, root):
         d = pd.read_csv(path)
         d['run_id'] = run
         d['setting'] = setting
-        d['cohort'] = cohort
+        d['source_cohort'] = cohort
+        d['cohort'], d['evaluation_variant'] = population_identity(cohort)
         d['subset'] = path.stem
         d['source_file'] = str(path)
         d['valid_rate'] = d['N Valid'] / d['N']
@@ -385,6 +471,9 @@ def explanations(source, runs, root):
 
 def dictionary(root):
     descriptions = {
+        'evaluation_variant': '输入口径：same_visit、mri90、mri180；MRI 窗口含边界',
+        'source_cohort': '预测导出中的队列别名，保留原始路径身份',
+        'evaluation_input': '预测元数据中的实际输入路径',
         'comparison_eligible': '该折跨模型比较组特征集合一致且原尺度加和通过核对',
         'comparison_exclusion': (
             '整组排除原因：特征集合不同，或模型输出与历史 SHAP 不一致'
@@ -422,6 +511,7 @@ def dictionary(root):
         'n_explained': '共同且模态可用的解释人数；汇总表为各折人数之和',
         'same_feature_set': '同组各模型的完整特征集合是否相同',
         'output_space': '解释的模型输出尺度，如 probability 或 logit',
+        'prediction_label_version': '预测文件 y_true 的结局版本，可与模型训练版本不同',
         'model_label_version': '开发模型时使用的标签版本',
         'evaluation_label_version': '计算本行指标采用的标签版本',
         'clinical_ad_confirmed': '经临床来源确认的 AD 诊断',

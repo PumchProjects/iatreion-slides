@@ -34,6 +34,7 @@ class ImplementationIdentityTest(unittest.TestCase):
                         model='rrl',
                         stage='internal',
                         cohort='4500',
+                        evaluation_variant='same_visit',
                         subset='h-mmse',
                         train_cohort='4500',
                         feature_scheme='clinical',
@@ -70,11 +71,13 @@ class ImplementationIdentityTest(unittest.TestCase):
                 prediction_kind='calibrated_fusion',
                 stage='internal',
                 cohort='4500',
+                evaluation_variant='same_visit',
                 subset='h-mmse',
                 train_cohort='4500',
                 feature_scheme='clinical',
                 task='MMSE',
-                model_label_version='baseline_ols_le3_v1',
+                model_label_version='legacy_full_visits_lt3',
+                prediction_label_version='baseline_ols_le3_v1',
                 y_true=[0, 1, 0, 1],
                 y_true_baseline=[0, 1, 0, 1],
                 probability=[0.1, 0.8, 0.3, 0.7],
@@ -87,6 +90,12 @@ class ImplementationIdentityTest(unittest.TestCase):
             root = Path(temp)
             evaluate(data, root, 20, 42)
             result = pd.read_csv(root / 'metrics.csv')
+            self.assertTrue(
+                result.evaluation_label_version.eq('baseline_ols_le3_v1').all()
+            )
+            self.assertTrue(
+                result.model_label_version.eq('legacy_full_visits_lt3').all()
+            )
             self.assertFalse(
                 result.duplicated(
                     [
